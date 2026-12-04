@@ -23,6 +23,10 @@
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
 
+#if CONFIG_D3D11VA
+#include "libavutil/hwcontext_d3d11va.h"
+#endif
+
 #include "avfilter.h"
 #include "filters.h"
 #include "formats.h"
@@ -159,6 +163,15 @@ static int hwupload_config_output(AVFilterLink *outlink)
 
     if (avctx->extra_hw_frames >= 0)
         ctx->hwframes->initial_pool_size = 2 + avctx->extra_hw_frames;
+
+#if CONFIG_D3D11VA
+    if (ctx->hwframes->format == AV_PIX_FMT_D3D11) {
+        AVD3D11VAFramesContext *frames_d3d11 = ctx->hwframes->hwctx;
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->hwframes->sw_format);
+        if (!(desc->flags & AV_PIX_FMT_FLAG_RGB))
+            frames_d3d11->BindFlags = D3D11_BIND_DECODER;
+    }
+#endif
 
     err = av_hwframe_ctx_init(ctx->hwframes_ref);
     if (err < 0)
