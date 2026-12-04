@@ -31,6 +31,9 @@ layout (local_size_x_id = 253, local_size_y_id = 254, local_size_z_id = 255) in;
 #define MODE_NV12 1
 #define MODE_YUV420 2
 #define MODE_YUV444 3
+#define MODE_NV16 4
+#define MODE_YUV422 5
+#define MODE_NV24 6
 
 layout (constant_id = 0) const int nb_planes = 0;
 layout (constant_id = 1) const int mode = MODE_COPY;
@@ -131,13 +134,23 @@ void main()
         }
 
         imageStore(output_img[0], pos, vec4(res.r, 0.0, 0.0, 0.0));
-        if (((pos.x | pos.y) & 1) != 0)
+        if (mode == MODE_NV24) {
+            write_nv12(res, pos);
+            return;
+        }
+
+        /* 4:2:2 subsamples horizontally only, 4:2:0 both ways */
+        bool is_422 = mode == MODE_NV16 || mode == MODE_YUV422;
+        if ((pos.x & 1) != 0 || (!is_422 && (pos.y & 1) != 0))
             return;
 
         res = rgb2yuv(scale_bilinear(0, vec2(pos) + 0.5f + out_chroma_loc, c_r, c_o));
+        ivec2 cpos = is_422 ? ivec2(pos.x >> 1, pos.y) : pos >> 1;
         switch (mode) {
-        case MODE_NV12:   write_nv12(res, pos >> 1); break;
-        case MODE_YUV420: write_420(res, pos >> 1);  break;
+        case MODE_NV12:
+        case MODE_NV16:   write_nv12(res, cpos); break;
+        case MODE_YUV420:
+        case MODE_YUV422: write_420(res, cpos);  break;
         }
     }
 }

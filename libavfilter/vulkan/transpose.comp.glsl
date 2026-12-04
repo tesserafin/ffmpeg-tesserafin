@@ -32,6 +32,7 @@ layout (set = 0, binding = 1) uniform writeonly image2D output_img[];
 
 layout (push_constant, scalar) uniform pushConstants {
     int dir;
+    int is_422;
 };
 
 void main()
@@ -44,6 +45,11 @@ void main()
     /* size is the output size, so the input is size.yx */
     ivec2 src = ivec2((dir & 2) != 0 ? size.y - 1 - pos.y : pos.y,
                       (dir & 1) != 0 ? size.x - 1 - pos.x : pos.x);
+
+    /* 4:2:2 chroma planes are half width and full height on both sides of the
+     * transpose, so the transposed coordinate has to be rescaled. */
+    if (is_422 != 0 && gl_LocalInvocationID.z > 0)
+        src = ivec2(src.x >> 1, src.y << 1);
 
     vec4 res = imageLoad(input_img[nonuniformEXT(gl_LocalInvocationID.z)], src);
 

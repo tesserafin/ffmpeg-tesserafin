@@ -53,6 +53,9 @@ enum ScaleMode {
     MODE_NV12,
     MODE_YUV420,
     MODE_YUV444,
+    MODE_NV16,
+    MODE_YUV422,
+    MODE_NV24,
 };
 
 typedef struct ScaleVulkanContext {
@@ -86,6 +89,56 @@ typedef struct ScaleVulkanContext {
     enum DebayerFunc debayer;
 } ScaleVulkanContext;
 
+/* Same YUV layout on both sides (planes, subsampling), only the depth or
+ * the packing of the samples differs: every plane is resampled on its own,
+ * as for an unchanged format. */
+static int yuv_same_layout(enum AVPixelFormat in, enum AVPixelFormat out)
+{
+    const AVPixFmtDescriptor *idesc = av_pix_fmt_desc_get(in);
+    const AVPixFmtDescriptor *odesc = av_pix_fmt_desc_get(out);
+    const int iplanes = av_pix_fmt_count_planes(in);
+
+    return !(idesc->flags & AV_PIX_FMT_FLAG_RGB) && idesc->nb_components >= 3 &&
+           !(odesc->flags & AV_PIX_FMT_FLAG_RGB) && odesc->nb_components >= 3 &&
+           (idesc->flags & AV_PIX_FMT_FLAG_PLANAR) &&
+           (odesc->flags & AV_PIX_FMT_FLAG_PLANAR) &&
+           iplanes > 1 && iplanes == av_pix_fmt_count_planes(out) &&
+           idesc->log2_chroma_w == odesc->log2_chroma_w &&
+           idesc->log2_chroma_h == odesc->log2_chroma_h;
+}
+
+/* RGB to YUV shader mode for an output format, or -1. Must match scale.comp.glsl. */
+static int rgb2yuv_mode(enum AVPixelFormat fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_P010:
+    case AV_PIX_FMT_P012:
+    case AV_PIX_FMT_P016:      return MODE_NV12;
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUV420P10:
+    case AV_PIX_FMT_YUV420P12:
+    case AV_PIX_FMT_YUV420P16: return MODE_YUV420;
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUV444P10:
+    case AV_PIX_FMT_YUV444P12:
+    case AV_PIX_FMT_YUV444P16: return MODE_YUV444;
+    case AV_PIX_FMT_NV16:
+    case AV_PIX_FMT_P210:
+    case AV_PIX_FMT_P212:
+    case AV_PIX_FMT_P216:      return MODE_NV16;
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUV422P10:
+    case AV_PIX_FMT_YUV422P12:
+    case AV_PIX_FMT_YUV422P16: return MODE_YUV422;
+    case AV_PIX_FMT_NV24:
+    case AV_PIX_FMT_P410:
+    case AV_PIX_FMT_P412:
+    case AV_PIX_FMT_P416:      return MODE_NV24;
+    default:                   return -1;
+    }
+}
+
 static av_cold int init_filter(AVFilterContext *ctx, AVFrame *in)
 {
     int err;
@@ -110,17 +163,16 @@ static av_cold int init_filter(AVFilterContext *ctx, AVFrame *in)
         break;
     };
 
-    if (s->vkctx.output_format == s->vkctx.input_format) {
+    if (s->vkctx.output_format == s->vkctx.input_format ||
+        yuv_same_layout(s->vkctx.input_format, s->vkctx.output_format)) {
         mode = MODE_COPY;
         if (in_desc->log2_chroma_w || in_desc->log2_chroma_h)
             chroma_planes = (1 << in_desc->comp[1].plane) | (1 << in_desc->comp[2].plane);
     } else {
-        switch (s->vkctx.output_format) {
-        case AV_PIX_FMT_NV12:    mode = MODE_NV12;   break;
-        case AV_PIX_FMT_YUV420P: mode = MODE_YUV420; break;
-        case AV_PIX_FMT_YUV444P: mode = MODE_YUV444; break;
-        default: return AVERROR(EINVAL);
-        }
+        int m = rgb2yuv_mode(s->vkctx.output_format);
+        if (m < 0)
+            return AVERROR(EINVAL);
+        mode = m;
     }
 
     RET(ff_vk_exec_pool_init(vkctx, s->qf, &s->e, FF_VK_DEFAULT_EXEC_CONTEXTS, 0, 0, 0, NULL));
@@ -328,6 +380,15 @@ fail:
     return err;
 }
 
+/* Conversions the compute shader handles itself; libswscale's Vulkan backend
+ * is only used for the others (it cannot convert packed RGB to YUV). */
+static int shader_can_convert(enum AVPixelFormat in, enum AVPixelFormat out)
+{
+    if (yuv_same_layout(in, out))
+        return 1;
+    return ff_vk_mt_is_np_rgb(in) && rgb2yuv_mode(out) >= 0;
+}
+
 static int scale_vulkan_config_output(AVFilterLink *outlink)
 {
     int err;
@@ -372,7 +433,8 @@ static int scale_vulkan_config_output(AVFilterLink *outlink)
             return AVERROR_PATCHWELCOME;
         }
     } else if ((inlink->w == outlink->w || inlink->h == outlink->h) &&
-               (s->vkctx.input_format != s->vkctx.output_format)) {
+               (s->vkctx.input_format != s->vkctx.output_format) &&
+               !shader_can_convert(s->vkctx.input_format, s->vkctx.output_format)) {
         s->sws = sws_alloc_context();
         if (!s->sws)
             return AVERROR(ENOMEM);
@@ -380,13 +442,15 @@ static int scale_vulkan_config_output(AVFilterLink *outlink)
         av_opt_set(s->sws, "scaler",
                    s->scaler == F_NEAREST ? "point" : "bilinear", 0);
     } else if (s->vkctx.output_format != s->vkctx.input_format) {
-        if (!ff_vk_mt_is_np_rgb(s->vkctx.input_format)) {
+        if (yuv_same_layout(s->vkctx.input_format, s->vkctx.output_format)) {
+            if (s->out_range != AVCOL_RANGE_UNSPECIFIED) {
+                av_log(avctx, AV_LOG_ERROR, "Cannot change range in yuv2yuv conversion\n");
+                return AVERROR(EINVAL);
+            }
+        } else if (!ff_vk_mt_is_np_rgb(s->vkctx.input_format)) {
             av_log(avctx, AV_LOG_ERROR, "Unsupported input format for conversion\n");
             return AVERROR(EINVAL);
-        }
-        if (s->vkctx.output_format != AV_PIX_FMT_NV12 &&
-            s->vkctx.output_format != AV_PIX_FMT_YUV420P &&
-            s->vkctx.output_format != AV_PIX_FMT_YUV444P) {
+        } else if (rgb2yuv_mode(s->vkctx.output_format) < 0) {
             av_log(avctx, AV_LOG_ERROR, "Unsupported output format\n");
             return AVERROR(EINVAL);
         }

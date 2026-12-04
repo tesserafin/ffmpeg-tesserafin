@@ -20,6 +20,7 @@
  */
 
 #include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
 #include "vulkan_filter.h"
 
 #include "filters.h"
@@ -39,6 +40,11 @@ typedef struct TransposeVulkanContext {
 
     int dir;
     int passthrough;
+    /* push constants: must match transpose.comp.glsl */
+    struct {
+        int dir;
+        int is_422;
+    } opts;
 } TransposeVulkanContext;
 
 static av_cold int init_filter(AVFilterContext *ctx, AVFrame *in)
@@ -47,6 +53,7 @@ static av_cold int init_filter(AVFilterContext *ctx, AVFrame *in)
     TransposeVulkanContext *s = ctx->priv;
     FFVulkanContext *vkctx = &s->vkctx;
     const int planes = av_pix_fmt_count_planes(s->vkctx.output_format);
+    const AVPixFmtDescriptor *pix_desc = av_pix_fmt_desc_get(s->vkctx.output_format);
 
     s->qf = ff_vk_qf_find(vkctx, VK_QUEUE_COMPUTE_BIT, 0);
     if (!s->qf) {
@@ -60,7 +67,10 @@ static av_cold int init_filter(AVFilterContext *ctx, AVFrame *in)
     ff_vk_shader_load(&s->shd, VK_SHADER_STAGE_COMPUTE_BIT, NULL,
                       (uint32_t []) { 32, 1, planes }, 0);
 
-    ff_vk_shader_add_push_const(&s->shd, 0, sizeof(int),
+    s->opts.dir    = s->dir;
+    s->opts.is_422 = pix_desc->log2_chroma_w == 1 && !pix_desc->log2_chroma_h;
+
+    ff_vk_shader_add_push_const(&s->shd, 0, sizeof(s->opts),
                                 VK_SHADER_STAGE_COMPUTE_BIT);
 
     const FFVulkanDescriptorSetBinding desc[] = {
@@ -110,16 +120,14 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         RET(init_filter(ctx, in));
 
     RET(ff_vk_filter_process_simple(&s->vkctx, &s->e, &s->shd, out, in,
-                                    VK_NULL_HANDLE, 1, &s->dir, sizeof(int)));
+                                    VK_NULL_HANDLE, 1, &s->opts, sizeof(s->opts)));
 
     RET(av_frame_copy_props(out, in));
 
     if (in->sample_aspect_ratio.num)
+        out->sample_aspect_ratio = av_inv_q(in->sample_aspect_ratio);
+    else
         out->sample_aspect_ratio = in->sample_aspect_ratio;
-    else {
-        out->sample_aspect_ratio.num = in->sample_aspect_ratio.den;
-        out->sample_aspect_ratio.den = in->sample_aspect_ratio.num;
-    }
 
     av_frame_free(&in);
 
